@@ -1,0 +1,625 @@
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any
+
+import httpx
+import typer
+from rich.console import Console
+from rich.logging import RichHandler
+
+from .config import (
+    Config,
+    Microsoft365DestinationConfig,
+    Microsoft365SourceConfig,
+    UserMapping,
+    load_config,
+)
+from .connectors.factory import source_capabilities
+from .microsoft.graph_client import GraphClient
+from .orchestrator import JobFn, Orchestrator
+from .state.db import count_failed_items_since, session_scope
+
+app = typer.Typer(help="Multi-source → Microsoft 365 migration tool", no_args_is_help=True)
+console = Console()
+
+_CONFIG_OPT = typer.Option("--config", "-c", help="Path to YAML config file")
+_USER_OPT = typer.Option("--user", "-u", help="Limit run to a single source identity")
+
+# Order workloads run in run-all / delta / whatif.
+_WORKLOAD_ORDER = ("contacts", "calendar", "files", "mail")
+
+
+def _setup_logging(level: str, log_file: Path | None) -> None:
+    handlers: list[logging.Handler] = [RichHandler(rich_tracebacks=True)]
+    if log_file:
+        # utf-8 so unicode in log messages (e.g. the "→" arrow) doesn't crash the
+        # handler on Windows, where FileHandler otherwise defaults to cp1252.
+        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+    logging.basicConfig(level=level, handlers=handlers, format="%(message)s", datefmt="[%X]")
+
+
+def _build_orchestrator(config_path: Path) -> Orchestrator:
+    cfg = load_config(config_path)
+    _setup_logging(cfg.log_level, cfg.log_file)
+    return Orchestrator(cfg)
+
+
+def _filter_users(cfg: Config, user: str | None) -> list[UserMapping] | None:
+    """`--user` narrows the run to one mapping; None means every configured user.
+
+    A `--user` that matches nothing is an error, never a fall-through to all
+    users — a typo must not migrate the whole tenant."""
+    if not user:
+        return None
+    matched = [u for u in cfg.users if u.source_id == user]
+    if not matched:
+        console.print(
+            f"[red]--user {user!r} does not match any configured source_id; nothing run."
+        )
+        raise typer.Exit(1)
+    return matched
+
+
+def _require_capability(cfg: Config, workload: str) -> None:
+    caps = source_capabilities(cfg)
+    if workload not in caps:
+        console.print(
+            f"[red]Source '{cfg.source.type}' does not support the '{workload}' workload "
+            f"(supports: {', '.join(sorted(caps))})."
+        )
+        raise typer.Exit(1)
+
+
+def _job_fn(workload: str) -> JobFn:
+    from .workloads.calendar_job import run_calendar
+    from .workloads.contacts_job import run_contacts
+    from .workloads.files_job import run_files
+    from .workloads.mail_job import run_mail
+
+    fns: dict[str, JobFn] = {
+        "contacts": run_contacts,
+        "calendar": run_calendar,
+        "files": run_files,
+        "mail": run_mail,
+    }
+    return fns[workload]
+
+
+def _utc_now_naive() -> datetime:
+    # ItemMap.updated_at stores SQLite CURRENT_TIMESTAMP (naive UTC).
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _exit_if_failures(failed_users: int, since: datetime) -> None:
+    """Exit 1 when the run left anything behind — a failed user-level run or
+    failed items — so scripted cutovers can't mistake a bad run for success."""
+    with session_scope() as s:
+        failed_items = count_failed_items_since(s, since)
+        outstanding = count_failed_items_since(s, datetime(1970, 1, 1))
+    if failed_users or failed_items:
+        console.print(
+            f"[red]Run finished with failures: {failed_users} user run(s), "
+            f"{failed_items} item(s). State is kept — re-run to retry."
+        )
+        raise typer.Exit(1)
+    if outstanding:
+        # A clean delta does not revisit items that failed in an earlier pass and
+        # now sit behind the cursor; say so rather than let exit 0 imply "all done".
+        console.print(
+            f"[yellow]{outstanding} item(s) from earlier runs are still marked failed "
+            "(all users). A delta does not retry them — re-run the full workload command "
+            "for those users; `migrator validate` shows where they are."
+        )
+
+
+def _run_single(workload: str, config: Path, user: str | None, mode: str = "full") -> None:
+    orch = _build_orchestrator(config)
+    _require_capability(orch.config, workload)
+    started = _utc_now_naive()
+    failed_users = orch.run_workload(
+        workload,
+        _job_fn(workload),
+        mode=mode,
+        max_workers=getattr(orch.config.workloads, workload).concurrency,
+        users=_filter_users(orch.config, user),
+    )
+    _exit_if_failures(failed_users, started)
+
+
+@app.command()
+def contacts(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+) -> None:
+    """Migrate contacts to Outlook."""
+    _run_single("contacts", config, user)
+
+
+@app.command()
+def calendar(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+) -> None:
+    """Migrate calendars and events."""
+    _run_single("calendar", config, user)
+
+
+@app.command()
+def files(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+) -> None:
+    """Migrate personal files to OneDrive."""
+    _run_single("files", config, user)
+
+
+@app.command()
+def mail(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+) -> None:
+    """Migrate mail to Outlook (Gmail / IMAP / Microsoft 365 source)."""
+    _run_single("mail", config, user)
+
+
+@app.command("shared-drives")
+def shared_drives(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    delta: Annotated[
+        bool, typer.Option("--delta", help="Migrate only files changed since the last run.")
+    ] = False,
+) -> None:
+    """Migrate Google Shared Drives → SharePoint (auto-provisions a site per drive)."""
+    orch = _build_orchestrator(config)
+    if orch.config.source.type != "google_workspace":
+        console.print("[red]shared-drives is only available for a google_workspace source.")
+        raise typer.Exit(1)
+    started = _utc_now_naive()
+    orch.run_shared_drives(mode="delta" if delta else "full")
+    _exit_if_failures(0, started)
+
+
+@app.command()
+def sharepoint(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    delta: Annotated[
+        bool, typer.Option("--delta", help="Migrate only files changed since the last run.")
+    ] = False,
+) -> None:
+    """Migrate SharePoint sites between Microsoft 365 tenants (microsoft365 source)."""
+    orch = _build_orchestrator(config)
+    if orch.config.source.type != "microsoft365":
+        console.print("[red]sharepoint is only available for a microsoft365 source.")
+        raise typer.Exit(1)
+    started = _utc_now_naive()
+    orch.run_sharepoint_sites(mode="delta" if delta else "full")
+    _exit_if_failures(0, started)
+
+
+@app.command("run-all")
+def run_all(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+) -> None:
+    """Run all enabled + supported workloads in sequence."""
+    orch = _build_orchestrator(config)
+    cfg = orch.config
+    caps = source_capabilities(cfg)
+    users = _filter_users(cfg, user)
+    started = _utc_now_naive()
+    failed_users = 0
+    for workload in _WORKLOAD_ORDER:
+        wcfg = getattr(cfg.workloads, workload)
+        if not wcfg.enabled:
+            continue
+        if workload not in caps:
+            console.print(
+                f"[yellow]Skipping '{workload}' — unsupported by source '{cfg.source.type}'."
+            )
+            continue
+        failed_users += orch.run_workload(
+            workload, _job_fn(workload), max_workers=wcfg.concurrency, users=users
+        )
+    _exit_if_failures(failed_users, started)
+
+
+@app.command()
+def delta(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+) -> None:
+    """Run a delta pass using stored sync cursors (post-cutover sync)."""
+    orch = _build_orchestrator(config)
+    cfg = orch.config
+    caps = source_capabilities(cfg)
+    users = _filter_users(cfg, user)
+    started = _utc_now_naive()
+    failed_users = 0
+    for workload in _WORKLOAD_ORDER:
+        wcfg = getattr(cfg.workloads, workload)
+        if not wcfg.enabled or workload not in caps:
+            continue
+        failed_users += orch.run_workload(
+            workload, _job_fn(workload), mode="delta", max_workers=wcfg.concurrency, users=users
+        )
+    _exit_if_failures(failed_users, started)
+
+
+@app.command()
+def whatif(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+    output: Annotated[
+        Path, typer.Option("--output", "-o", help="CSV output path")
+    ] = Path("whatif_manifest.csv"),
+) -> None:
+    """Dry-run inventory: enumerate every item that would be moved and write a CSV.
+
+    Does not connect to the destination or modify state.
+    """
+    import migrator as _pkg
+
+    from .whatif import ManifestWriter
+
+    orch = _build_orchestrator(config)
+    cfg = orch.config
+    caps = source_capabilities(cfg)
+    users = _filter_users(cfg, user)
+
+    with ManifestWriter(output) as manifest:
+        _pkg._current_manifest = manifest
+        try:
+            for workload in _WORKLOAD_ORDER:
+                wcfg = getattr(cfg.workloads, workload)
+                if not wcfg.enabled or workload not in caps:
+                    continue
+                orch.run_workload(
+                    workload, _job_fn(workload), mode="whatif",
+                    max_workers=wcfg.concurrency, users=users,
+                )
+        finally:
+            count = manifest.count
+            _pkg._current_manifest = None
+
+    console.print(f"[green]Whatif manifest written: {output} ({count} items)")
+
+
+@app.command("init-config")
+def init_config(
+    source_type: Annotated[
+        str,
+        typer.Option(
+            "--type",
+            "-t",
+            help="Source type: google_workspace | imap | microsoft365",
+        ),
+    ],
+    tenant_id: Annotated[
+        str, typer.Option("--tenant-id", help="Destination M365 tenant id")
+    ],
+    client_id: Annotated[
+        str, typer.Option("--client-id", help="Destination Entra app client id")
+    ],
+    thumbprint: Annotated[
+        str, typer.Option("--thumbprint", help="Destination certificate thumbprint")
+    ],
+    mapping: Annotated[
+        Path | None,
+        typer.Option("--mapping", "-m", help="User-mapping CSV (source_id,dest_id[,imap_*])"),
+    ] = None,
+    credentials_dir: Annotated[
+        Path, typer.Option("--credentials-dir", help="Folder holding the JSON/PEM credentials")
+    ] = Path("credentials"),
+    output: Annotated[
+        Path, typer.Option("--output", "-o", help="Where to write the generated config")
+    ] = Path("config.yaml"),
+    force: Annotated[
+        bool, typer.Option("--force", help="Overwrite the output file if it exists")
+    ] = False,
+    # Source-specific options (only the relevant ones are required).
+    admin_email: Annotated[
+        str | None, typer.Option("--admin-email", help="[google_workspace] delegated admin email")
+    ] = None,
+    imap_host: Annotated[
+        str | None, typer.Option("--imap-host", help="[imap] server hostname")
+    ] = None,
+    imap_port: Annotated[int, typer.Option("--imap-port", help="[imap] server port")] = 993,
+    imap_ssl: Annotated[
+        bool, typer.Option("--imap-ssl/--no-imap-ssl", help="[imap] use SSL")
+    ] = True,
+    source_tenant_id: Annotated[
+        str | None, typer.Option("--source-tenant-id", help="[microsoft365] source tenant id")
+    ] = None,
+    source_client_id: Annotated[
+        str | None, typer.Option("--source-client-id", help="[microsoft365] source app client id")
+    ] = None,
+    source_thumbprint: Annotated[
+        str | None,
+        typer.Option("--source-thumbprint", help="[microsoft365] source certificate thumbprint"),
+    ] = None,
+    # National cloud of each tenant (GCC uses the global endpoints).
+    cloud: Annotated[
+        str,
+        typer.Option(
+            "--cloud", help="Destination tenant cloud: global | gcc | gcc_high | dod | china"
+        ),
+    ] = "global",
+    source_cloud: Annotated[
+        str,
+        typer.Option("--source-cloud", help="[microsoft365] source tenant cloud (same values)"),
+    ] = "global",
+    # Explicit credential overrides (resolve ambiguity in --credentials-dir).
+    service_account_key: Annotated[
+        Path | None, typer.Option("--service-account-key", help="Override discovered JSON key")
+    ] = None,
+    cert: Annotated[
+        Path | None,
+        typer.Option("--cert", help="Destination PEM private key (overrides discovery)"),
+    ] = None,
+    source_cert: Annotated[
+        Path | None,
+        typer.Option("--source-cert", help="Source PEM private key (overrides discovery)"),
+    ] = None,
+) -> None:
+    """Scaffold a config.yaml from CLI inputs, a credentials/ folder, and a mapping CSV.
+
+    Auto-discovers the service-account JSON and the certificate private-key
+    PEM(s) in --credentials-dir, reads the user mappings from --mapping, and
+    writes a validated config to --output.
+    """
+    from .configgen import (
+        ConfigGenError,
+        build_config_dict,
+        check_key_files,
+        discover_credentials,
+        dump_config_yaml,
+        parse_mapping_csv,
+    )
+
+    if output.exists() and not force:
+        console.print(f"[red]{output} already exists. Pass --force to overwrite.")
+        raise typer.Exit(1)
+
+    try:
+        creds = discover_credentials(
+            credentials_dir,
+            source_type,
+            service_account_key=service_account_key,
+            dest_cert=cert,
+            source_cert=source_cert,
+        )
+        check_key_files(creds)
+
+        if mapping is not None:
+            users = parse_mapping_csv(mapping)
+        else:
+            console.print(
+                "[yellow]No --mapping CSV given; writing a placeholder users[] entry to edit."
+            )
+            users = [{"source_id": "CHANGE_ME@source", "dest_id": "CHANGE_ME@dest"}]
+
+        cfg = build_config_dict(
+            source_type=source_type,
+            creds=creds,
+            users=users,
+            dest_tenant_id=tenant_id,
+            dest_client_id=client_id,
+            dest_thumbprint=thumbprint,
+            admin_email=admin_email,
+            imap_host=imap_host,
+            imap_port=imap_port,
+            imap_ssl=imap_ssl,
+            source_tenant_id=source_tenant_id,
+            source_client_id=source_client_id,
+            source_thumbprint=source_thumbprint,
+            dest_cloud=cloud,
+            source_cloud=source_cloud,
+        )
+    except ConfigGenError as exc:
+        console.print(f"[red]{exc}")
+        raise typer.Exit(1) from exc
+
+    output.write_text(dump_config_yaml(cfg), encoding="utf-8")  # load_config reads UTF-8
+    console.print(
+        f"[green]Wrote {output} — source '{source_type}', {len(users)} user mapping(s)."
+    )
+    console.print("[dim]Review it, then run: migrator smoke-test --config " + str(output))
+
+
+@app.command()
+def validate(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    output: Annotated[
+        Path, typer.Option(help="Report output path")
+    ] = Path("migration_report.html"),
+) -> None:
+    """Generate a validation report: source vs destination counts."""
+    from .reporting import generate_report
+
+    cfg = load_config(config)
+    _setup_logging(cfg.log_level, cfg.log_file)
+    generate_report(cfg, output)
+    console.print(f"[green]Report written to {output}")
+
+
+@app.command("smoke-test")
+def smoke_test(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+) -> None:
+    """Phase 0 smoke test: probe the configured source, then create+delete a test
+    folder in the destination mailbox."""
+    cfg = load_config(config)
+    _setup_logging(cfg.log_level, cfg.log_file)
+
+    if not cfg.users:
+        console.print("[red]No users configured.")
+        raise typer.Exit(1)
+
+    pilot = cfg.users[0]
+    kind = " (shared mailbox)" if pilot.mailbox_type == "shared" else ""
+    console.print(f"[bold]Smoke test: pilot user = {pilot.source_id} → {pilot.dest_id}{kind}")
+
+    from rich.markup import escape
+
+    from .auth.keyfile import KeyFileError
+    from .auth.ms_auth import TokenError
+
+    # What the smoke test exists to find — a wrong key file, a refused sign-in,
+    # a pilot account that is not there, a missing permission — is a finding,
+    # not a crash: print the line that says what to fix, not a traceback.
+    for side, probe in (("source", _probe_source), ("destination", _probe_destination)):
+        try:
+            probe(cfg, pilot)
+        except KeyFileError as exc:  # already names its tenant block
+            finding = str(exc)
+        except (TokenError, _SmokeFinding) as exc:
+            finding = f"{side}: {exc}"
+        except httpx.HTTPStatusError as exc:
+            finding = f"{side}: {_explain_graph_error(exc)}"
+        else:
+            continue
+        console.print(f"[red]{escape(finding)}")
+        raise typer.Exit(1)
+
+    from .state.db import init_db, session_scope
+    from .state.models import JobRun
+
+    init_db(cfg.state_db)
+    with session_scope() as s:
+        s.add(JobRun(
+            user_email=pilot.source_id, workload="smoke_test", mode="smoke", status="done",
+        ))
+    console.print("[bold green]Smoke test passed.")
+
+
+def _probe_source(cfg: Config, pilot: UserMapping) -> None:
+    stype = cfg.source.type
+    if stype == "google_workspace":
+        from .config import GoogleWorkspaceSourceConfig
+        from .google.gmail import list_labels
+
+        assert isinstance(cfg.source, GoogleWorkspaceSourceConfig)
+        labels = list_labels(cfg.source, pilot.source_id)
+        console.print(f"[green]Google OK — found {len(labels)} Gmail labels")
+    elif stype == "imap":
+        from .config import ImapSourceConfig
+        from .connectors.imap import ImapSource
+
+        assert isinstance(cfg.source, ImapSourceConfig)
+        src = ImapSource(cfg.source)
+        try:
+            conn = src._connect(pilot)
+            typ, data = conn.list()
+            console.print(
+                f"[green]IMAP OK — login succeeded, {len(data)} folders listed (status={typ})"
+            )
+        finally:
+            src.close()
+    elif stype == "microsoft365":
+        from .config import Microsoft365SourceConfig
+
+        assert isinstance(cfg.source, Microsoft365SourceConfig)
+        orch = Orchestrator(cfg)
+        with orch.source_graph_client() as gc:
+            info = _resolve_pilot(gc, pilot.source_id, "source_id", cfg.source)
+            name = info.get("displayName", pilot.source_id)
+            console.print(f"[green]M365 source OK — resolved {name}")
+    else:
+        console.print(f"[yellow]No source probe implemented for type '{stype}'")
+
+
+class _SmokeFinding(Exception):
+    """A problem the smoke test found; printed as one line, without a traceback."""
+
+
+def _resolve_pilot(
+    gc: GraphClient,
+    user_id: str,
+    field: str,
+    tenant: Microsoft365SourceConfig | Microsoft365DestinationConfig,
+) -> dict[str, Any]:
+    """GET /users/{id} for the pilot mapping. A 404 here is the commonest
+    first-run finding (the account is not in that tenant under that name), so it
+    is explained — with the sign-in names the tenant does have — not raised raw."""
+    try:
+        info: dict[str, Any] = gc.get(
+            f"/users/{user_id}",
+            params={"$select": "id,displayName,userPrincipalName"},
+            quiet_statuses=(404,),
+        )
+        return info
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
+        raise _SmokeFinding(
+            f"no user '{user_id}' in tenant {tenant.tenant_id} ({tenant.cloud} cloud, "
+            f"{gc.base_url}). users[].{field} must be the account's sign-in name "
+            "(userPrincipalName) or object id in that tenant — a mail alias does not "
+            "resolve — and the account must already exist: the tool does not create "
+            f"users or mailboxes.{_sign_in_name_hints(gc, user_id)}"
+        ) from exc
+
+
+def _sign_in_name_hints(gc: GraphClient, user_id: str) -> str:
+    """Sign-in names read from the tenant that may be the one that was meant."""
+
+    def names(**params: str) -> list[str]:
+        data = gc.get("/users", params={"$select": "userPrincipalName", "$top": "5", **params})
+        return [u["userPrincipalName"] for u in data.get("value", []) if u.get("userPrincipalName")]
+
+    local = user_id.split("@", 1)[0].replace("'", "''")  # OData string literal
+    try:
+        if local and (found := names(**{"$filter": f"startswith(userPrincipalName,'{local}')"})):
+            return f" Similar sign-in names there: {', '.join(found)}."
+        if found := names():
+            return f" Sign-in names in that tenant look like: {', '.join(found)}."
+    except httpx.HTTPError:
+        return ""
+    return " The app could not list any user in that tenant."
+
+
+def _explain_graph_error(exc: httpx.HTTPStatusError) -> str:
+    """Graph's own error code + message, plus what it usually means here."""
+    try:
+        err = exc.response.json().get("error", {})
+        code, message = str(err.get("code", "")), str(err.get("message", ""))
+    except ValueError:  # not a JSON error body
+        code, message = "", exc.response.text[:300]
+    status = exc.response.status_code
+    hint = ""
+    if code == "MailboxNotEnabledForRESTAPI":
+        hint = (
+            " The account exists but has no Exchange Online mailbox: assign it a license "
+            "(or wait for the mailbox to finish provisioning)."
+        )
+    elif status == 403:
+        hint = (
+            " The app registration lacks an application permission for this call, or admin "
+            "consent has not been granted in this tenant (see Prerequisites in the README)."
+        )
+    elif status == 401:
+        hint = " The token was not accepted: check the tenant block's `cloud`."
+    return (
+        f"Graph answered {status} {code} to {exc.request.method} {exc.request.url}: "
+        f"{message}{hint}"
+    )
+
+
+def _probe_destination(cfg: Config, pilot: UserMapping) -> None:
+    from .auth.ms_auth import MSTokenProvider
+
+    tp = MSTokenProvider.from_config(cfg.destination)
+    with GraphClient(tp) as gc:
+        console.print(f"[dim]Destination cloud: {cfg.destination.cloud} ({gc.base_url})")
+        user_info = _resolve_pilot(gc, pilot.dest_id, "dest_id", cfg.destination)
+        ms_id = user_info["id"]
+        folder = gc.post(
+            f"/users/{ms_id}/mailFolders", json={"displayName": "_migrator_smoke_test"}
+        )
+        folder_id = folder["id"]
+        console.print(f"[green]Destination OK — created test folder id={folder_id}")
+        gc.delete(f"/users/{ms_id}/mailFolders/{folder_id}")
+        console.print("[green]Destination OK — deleted test folder")

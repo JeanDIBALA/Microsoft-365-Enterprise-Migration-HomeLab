@@ -1,0 +1,423 @@
+# TODO / Backlog
+
+Open work items identified during review, roughly ordered by data-fidelity
+impact. None of the **Open** items are wired up yet — treat as the backlog.
+This file is the single source of truth for the backlog (`CLAUDE.md` points here).
+
+## Recently completed (2026-11-20 progress display)
+
+- **Per-user progress instead of a spinner.** `Orchestrator.run_workload` draws
+  one row per user being migrated (`progress.RunProgress`): a bar with items
+  done / expected, percentage, rate and time left when the connector could
+  size its listing, a running count when it could not. Connectors report the
+  size through `BaseSource.expected_total` (same keys as the cursors): the
+  M365 source sums the mail folders' `totalItemCount` (read off the folder
+  listing it already makes) and asks for `$count=true` on contact and event
+  collections (best-effort: anything but a count means "unknown"); the Google
+  source reports the length of the result sets it buffers (contacts, events,
+  Drive delta). Jobs wrap their listing in `ctx.track(...)`. Each user's
+  position is also logged every 5 minutes (every minute when output is piped),
+  and the "Completed" line carries the item count. Totals are estimates and
+  never decide what is migrated. Unverified against a live tenant, the
+  `$count` on events in particular.
+
+## Recently completed (2026-11-19 GCC High + shared mailboxes)
+
+- **National clouds.** `destination.cloud` / `source.cloud`
+  (`global` | `gcc` | `gcc_high` | `dod` | `china`) select the Entra authority,
+  token scope and Graph service root per tenant; `init-config` takes `--cloud`
+  / `--source-cloud`. Previously `login.microsoftonline.com` and
+  `graph.microsoft.com` were hardcoded in five modules, so a GCC High tenant
+  could not authenticate at all. Next/delta links and upload URLs on the
+  cloud's own hosts are routed and authenticated per client.
+- **Shared mailboxes.** `users[].mailbox_type: shared` (CSV column
+  `mailbox_type`). Mail, contacts and calendar already worked through
+  `/users/{upn}`; the files workload now skips the mapping instead of polling
+  ~2.5 min for a OneDrive that cannot exist and failing the run.
+- **OneDrive file names with `#` / `%` upload correctly.** The name is
+  percent-encoded in path-based addressing; a raw `#` (possible from an M365
+  source, which does not sanitize names) became a URL fragment and truncated
+  the upload path.
+- **Certificate thumbprints are normalized and validated at config load.**
+  A thumbprint pasted as `openssl` prints it (`AB:CD:..`, 59 characters) loaded
+  fine and then failed the smoke test inside MSAL with a bare
+  `binascii.Error: Odd-length string`. Separators are now stripped, and a value
+  that is not 40 hex digits is rejected naming the tenant block (`init-config`
+  names the flag).
+- **A wrong file in `certificate_path` is named before sign-in.** The field
+  holds the PEM private key, but its name invites the certificate or a .pfx;
+  MSAL then failed the first token request with `InvalidKeyError: Could not
+  parse the provided public key.` `auth/keyfile.py` parses the file up front
+  and says what it is and which tenant block it belongs to; `init-config` runs
+  the same check and no longer treats a certificate PEM next to its key as a
+  candidate. A missing file reports the absolute path tried, and both cases
+  list the private keys that are in the folder; `smoke-test` prints the
+  message without a traceback.
+- **Mail delta replays read/unread, flag and category changes (M365 source).**
+  `workloads.mail.replay_read_state` (default true). The connector fingerprints
+  each message's state; the job records it at import and, on a delta, PATCHes
+  only the aspects that changed at the source onto the migrated copy. A frozen
+  source therefore never rewrites what a user did in the new mailbox. The delta
+  lists the whole mailbox (headers only) to compare. Unverified against a live
+  tenant; folder moves and deletions are still not replayed.
+- **Delta passes made dependable (M365 source audit before the first pilot).**
+  - *Stable source ids.* The source client sends `Prefer:
+    IdType="ImmutableId"` (`source.immutable_ids`, default true). Regular
+    Outlook ids change when an item is moved between folders, so a migrated
+    message the user filed elsewhere was imported again by the next pass.
+  - *A delta with no cursor fails the run* (`NoDeltaCursor`, exit 1) instead
+    of warning and exiting 0 with new items left behind.
+  - *A failed item no longer blocks deltas forever.* The first full pass seeds
+    the cursor even with failures (they are behind any cursor and only a full
+    re-run retries them); an existing cursor is still held on failure. A clean
+    run reports `failed` rows left by earlier runs.
+  - *Clock skew.* Timestamp deltas (mail/contacts/calendar) re-read 10 minutes
+    before the cursor.
+  - *Cheap re-runs.* M365 message bodies load lazily, after the idempotency
+    check, so a full re-run no longer downloads the whole mailbox to skip it.
+- **M365 source mail no longer 400s on the folder listing.** The connector
+  selected `wellKnownName`, which exists only on the beta `mailFolder`; on
+  v1.0 the request is a 400, so the first live tenant-to-tenant mail run (and
+  whatif) failed before reading a message. System folders are now found by
+  addressing each by its well-known name and matching ids, which also makes
+  the mapping independent of the mailbox's language.
+- **`smoke-test` explains what it finds.** A pilot `source_id` / `dest_id`
+  that does not resolve (Graph 404), a missing permission or consent (403), an
+  account without a mailbox and a refused sign-in are each printed as one line
+  naming the side, tenant and cloud — the 404 with sign-in names read from
+  that tenant — instead of an httpx/tenacity traceback. First live GCC High
+  run (2026-11-19): sign-in and Graph routing on `login.microsoftonline.us` /
+  `graph.microsoft.us` work; workloads are still unexercised there.
+
+## Recently completed (2026-09-17 mechanism review)
+
+- **`--user <unmatched>` no longer runs every user.** The CLI exits 1 when the
+  filter matches nothing; `Orchestrator.run_workload` treats an explicit list
+  (even empty) as-is and only `None` as "all users".
+- **Files land in the right folder regardless of listing order.**
+  `files_job` resolves parents through a FolderMap-backed `_FolderIndex` and
+  defers children whose folder has not been seen yet (Drive `files.list` and
+  Graph delta feeds do not order parents first; a delta pass re-emits only the
+  changed child). Orphans with a parent outside the corpus go to the root with
+  a warning; children of a folder that failed to create fail with a clear
+  reason instead of falling through to the root.
+- **CLI exit code sees re-run failures.** `upsert_item`/`save_cursor` stamp
+  `updated_at` in their ON CONFLICT set (SQLAlchemy does not apply
+  `onupdate` there) and `count_failed_items_since` compares in the stored
+  string format (same-second failures were sorting *before* the run start).
+- **IMAP delta no longer drops mail after expunges** — the search is
+  `UID SEARCH UID <uidnext>:*`; a bare set is *sequence numbers* (RFC 3501
+  §6.4.8). FLAGS are parsed from every FETCH response part (request-order
+  servers put them after the literal), and a per-message FETCH failure becomes
+  a `fetch_error` item rather than aborting the folder.
+- **A single unreadable message no longer aborts the mailbox run.** Every mail
+  connector yields a `SourceMessage.fetch_error` stub for a failed raw fetch
+  (Gmail/M365 skip a 404 = deleted mid-run); `mail_job` fails just that item
+  and holds the cursor. Google `execute()` calls carry `num_retries`
+  (`google.NUM_RETRIES`) for 5xx/429/socket errors.
+- **Attached emails survive the JSON import.** `message/rfc822` parts are
+  carried as `.eml` file attachments instead of having their body spliced into
+  the outer message; the large-MIME pruner extracts them whole too.
+- **Delta passes apply modifications.** `SourceContact`/`SourceEvent` carry a
+  `source_hash` (People/Calendar etag, Graph changeKey); a delta pass PATCHes
+  an already-migrated item whose hash changed and skips unchanged ones. A
+  recorded `dest_id` means "exists at the destination" even after a failed
+  update, so retries PATCH rather than duplicate. People tombstones
+  (`metadata.deleted`) delete the migrated contact instead of creating a blank
+  one; cancelled events are deleted in any mode.
+- **M365 source reads contact sub-folders** (`contactFolders` walked
+  recursively, flattened to the folder display name); `/users/{id}/contacts`
+  alone is only the default folder.
+- **SharePoint provisioning is resumable** — the group id is recorded
+  (`FolderMap` workload `sharepoint_group`) before polling, so a timeout
+  re-run resumes the poll instead of POSTing a duplicate `mailNickname`.
+- **429 handling** sleeps Retry-After exactly once via tenacity's wait (no extra
+  exponential backoff) and no longer tears down the connection pool.
+- **Job-loop harnesses** now cover files, contacts and calendar
+  (`test_files_job.py`, `test_contacts_job.py`, `test_calendar_job.py`) plus
+  `test_imap.py`, `test_gmail.py`, `test_m365_source.py`, `test_state.py`,
+  `test_cli.py`.
+
+## Recently completed (2026-07-24 backlog pass)
+
+- **Gmail STARRED → Outlook follow-up flag, IMPORTANT → "Important" category**
+  (google connector sets them; both import modes and the whatif notes carry
+  them). IMAP/M365 sources already mapped their flag equivalents.
+- **Gmail Spam/Trash enumerated** (`workloads.mail.include_spam_trash`, default
+  true; they route to JunkEmail / DeletedItems).
+- **Contact photos migrate** — lazy `photo_ref`/`fetch_contact_photo` on the
+  connectors (Google People photo URL, skipping generated avatars; M365
+  `photo/$value`), uploaded best-effort after create. `ensure_contact_folder`
+  also gained the pagination + 409 recovery the mail/drive writers have.
+- **Recurring-event exceptions reconciled (Google source)** — modified /
+  cancelled single occurrences are deferred until the series master exists,
+  matched via `/events/{master}/instances` around `originalStartTime`, then
+  PATCHed or DELETEd. Idempotent via ItemMap; failures hold the cursor.
+- **paths.py sanitization fixed** — extensionless reserved names (rpartition
+  bug), COM0/LPT0, desktop.ini, `_vti_`.
+- **mail_job end-to-end test harness** (fake source + fake Graph client):
+  idempotent reruns, done-before-extras duplicate prevention, failure-gated
+  cursors, unseeded-delta refusal.
+
+## Recently completed (2026-07-24 review + fix pass)
+
+- **Mail no longer imports as drafts dated "now".** Default
+  `workloads.mail.import_mode: json` creates messages via the JSON API with
+  create-time MAPI extended properties (`PidTagMessageFlags`,
+  `PidTagClientSubmitTime`/`PidTagMessageDeliveryTime`,
+  `PidTagTransportMessageHeaders`) — non-draft, original dates, read state and
+  categories on create. `mime` mode (byte-perfect, draft-flagged) remains
+  available. *Note: messages migrated before this change are drafts and cannot
+  be fixed in place — Graph cannot clear the unsent flag post-create; they need
+  delete + re-import.*
+- **Files writer conforms to Graph docs.** `upload_small_file` uses PUT (POST
+  is 405); `ensure_folder` paginates `/children` and matches client-side
+  (the endpoint does not support `$filter`) with 409 re-resolution.
+- **Upload-session PUTs no longer send Authorization** (docs warn it can 401);
+  they also no longer inherit the JSON content-type default.
+- **SQLite configured for the threaded pools** (`check_same_thread=False`,
+  30 s busy timeout, WAL).
+- **Rerun-duplicate hazard in mail_job removed** — items are marked done
+  immediately after the primary import; extra folder copies / mime-mode flag
+  patches are best-effort and never flip a done item back to failed.
+- **Cursors are failure-safe** — no job advances its sync cursor when the run
+  had failed items (they'd fall behind the cursor and be lost to every future
+  delta), and an unseeded `delta` refuses instead of silently full-scanning.
+- **SharePoint provisioning hardened** — groups created Private, with sanitized
+  `mailNickname` and `owners@odata.bind` from `destination.sharepoint_site_owner`
+  (app-only groups without owners may never provision their site); the site
+  poll re-raises permanent errors instead of sleeping through them.
+- **Recurrence mapping fixed** — BYMONTHDAY lists/negatives no longer crash the
+  calendar run (calendar_job also isolates enumeration failures per calendar);
+  bare `FREQ=MONTHLY`/`YEARLY` derive day/month from DTSTART; `BYSETPOS` and
+  `WKST`/`firstDayOfWeek` honored; `relativeYearly` emitted.
+- **Contacts delta actually works now** — `requestSyncToken=True` is sent (the
+  People API never returns `nextSyncToken` without it) and an expired token
+  (410) re-baselines with a full sync. Gmail delta falls back to a full sync on
+  an expired historyId (404). M365 drive delta skips `deleted`-facet tombstones.
+- **CLI exits non-zero on failure** — any failed user-run or item failure during
+  the run exits 1.
+- **Calendar attendees/organizer identity remap** (`IdentityMap.remap_event`).
+- **`validate` report includes namespaced workloads** (`shared_drive:*` /
+  `sharepoint_site:*` discovered from `ItemMap`).
+
+---
+
+## Open — Correctness / data fidelity
+
+- **Verify on the pilot: creating events with attendees may send invitations.**
+  Graph sends meeting requests when an event is created with attendees (the
+  mailbox owner becomes organizer) and cancellations on DELETE of a meeting;
+  `_map_event` and the M365 `_EVENT_FIELDS` both carry attendees, and the
+  identity remap makes those addresses live. Events where the user was only an
+  attendee are recreated with the user as organizer. Not verifiable without a
+  tenant — migrate one meeting into a pilot mailbox and check attendee inboxes
+  before any calendar run. **Change adds (if confirmed):** a
+  `workloads.calendar` option to strip attendees into the body text.
+
+- **`multi_label_policy: categories` still duplicates.** `resolve_label_placement`
+  returns the system folders *plus* the primary user-label folder, so an Inbox
+  message with one user label gets two copies under the policy documented as
+  "one primary folder". Decide whether Inbox-with-category or label-folder-only
+  is the intended single placement. Whatif notes ("folders: Inbox+1 more") make
+  the current behaviour visible.
+
+- **Mail delta does not replay folder moves or deletions; Gmail/IMAP replay
+  nothing.** An M365 source replays read/flag/category changes (see Recently
+  completed), but a migrated message the user has since filed elsewhere stays
+  in its old folder at the destination, and one they deleted stays. Gmail
+  history is enumerated for `messageAdded` only and IMAP by new UIDs, so
+  neither re-lists migrated mail at all. After a long gap between the full
+  pass and cutover, users see filed or deleted mail back in its old place.
+  **Change adds:** for M365, record the source folder per message and move the
+  destination copy when it differs (the delta already lists
+  `parentFolderId`), taking the new destination id from the move response;
+  for Gmail/IMAP, re-list state (labelAdded/labelRemoved history, FLAGS) and
+  set `SourceMessage.state_hash`.
+
+- **A state-replaying mail delta costs a full mailbox listing.** Each delta
+  lists every message's headers (500 per page) and does one state lookup per
+  message, because it is undocumented whether read/flag changes move
+  `lastModifiedDateTime`. Fine for hundreds of mailboxes, slow for thousands.
+  **Change adds:** per-folder `messages/delta` tokens, or a verified
+  `lastModifiedDateTime` filter; preload a mailbox's `ItemMap` rows instead of
+  one query per message.
+
+- **Timestamp-based delta for mail/contacts/calendar (M365 source) is
+  adds-and-edits only.** Only files use real Graph delta tokens; the M365
+  connector sets the cursor to "now" and filters on
+  `receivedDateTime`/`lastModifiedDateTime ge since` (with a 10-minute overlap
+  for clock skew). It therefore never sees: deletions of contacts or events
+  (they stay at the destination), a message that entered the mailbox with an
+  old received date (import, move in from an archive or another mailbox), or
+  — for mail — any change to an already-migrated message. The listing is
+  offset-paged, so a hard delete during a pass can shift one other item past a
+  page boundary; a full re-run picks it up. **Change adds:** proper Graph delta
+  queries (`/mailFolders/{id}/messages/delta`, `/contacts/delta`,
+  `/events/delta`) with `@removed` handling, and — for mail — replaying
+  read/flag changes, moves and deletions onto the migrated copy.
+
+- **Files delta does not replay renames, moves or deletions (M365 source).**
+  `_iter_drive` drops `deleted` tombstones; a re-emitted file whose hash is
+  unchanged is skipped, so a rename or move is not applied; a renamed *folder*
+  is re-created under its new name by `ensure_folder` while its earlier
+  children stay in the old one. **Change adds:** PATCH name/parentReference on
+  the recorded destination item for a re-emitted known item; optional delete
+  propagation.
+
+- **A destination copy deleted or moved by the user stalls its delta.**
+  Contacts/events are PATCHed by the recorded `dest_id`; if that item is gone
+  the PATCH 404s, the item is marked failed and the cursor is held on every
+  later delta. **Change adds:** treat a 404 on update as "re-create or skip",
+  and consider immutable ids on the destination client too.
+
+- **Gmail and IMAP still download a message before the idempotency check.**
+  Only the M365 connector uses the lazy `SourceMessage.load_mime`.
+  **Change adds:** the same for `connectors/google.py` and `connectors/imap.py`.
+
+- **Tenant-level flows still skip quietly without a cursor.** `shared-drives
+  --delta` / `sharepoint --delta` warn and continue (exit 0) for a drive or
+  site with no cursor, and still gate cursor seeding on zero failures.
+  **Change adds:** route them through `workloads/cursors.py`.
+
+- **JSON mail import re-encodes the body.** The default `import_mode: json`
+  parses MIME and rebuilds body/attachments — not byte-perfect (S/MIME,
+  unusual multipart structures). `mime` mode preserves bytes but creates
+  drafts.
+  **Change adds:** evaluate Microsoft's mailbox import/export API (beta) as the
+  long-term high-fidelity path.
+
+- **IMAP folder names decode wrong.** Names are decoded as UTF-8 instead of
+  RFC 3501 modified UTF-7 (non-ASCII folders mangled and won't round-trip into
+  SELECT/STATUS), and LIST responses returned as literals (tuples) are skipped
+  entirely — those folders are never migrated.
+  **Change adds:** modified-UTF-7 decode + literal LIST handling.
+
+- **Recurring-event exceptions (M365 source only now).** The Google source
+  reconciles them; the M365 connector's `/calendars/{id}/events` never
+  enumerates exceptions at all.
+  **Change adds:** enumerate exceptions (e.g. via `/events/{id}/instances` or
+  calendarView) and route them through the same `_apply_exception` path.
+
+- **No calendar attachments.** `create_event` posts only the body.
+  **Change adds:** event attachment migration via the attachment APIs.
+
+- **`ensure_calendar` neither paginates nor recovers from a duplicate.** Unlike
+  `ensure_mail_folder` / `ensure_contact_folder` / drive `ensure_folder`, it does a
+  single un-paginated `GET /users/{id}/calendars` and matches on name. A calendar
+  past the first page is missed, and since Graph permits duplicate calendar names
+  the create silently succeeds — the pass then writes every event into a second
+  calendar of the same name (and a later run can add another).
+  **Change adds:** the paginate + re-resolve pattern the other folder writers use.
+
+## Open — Coverage / functionality
+
+- **No expected totals for files, Gmail mail or IMAP mail.** Those listings
+  give no cheap count, so their progress row is a running count with no
+  percentage or time left. **Change adds:** Gmail `users.getProfile`
+  (`messagesTotal`); IMAP `STATUS (MESSAGES)` summed over the folders before
+  the first FETCH; for files either a metadata-only listing pass before the
+  upload pass or a byte-based bar from the drive's used size.
+
+- **The tenant-level flows show no progress.** `shared-drives` and
+  `sharepoint` bypass `run_workload`, so they run with the counting-only
+  `ItemProgress` and draw nothing. **Change adds:** a `RunProgress` row per
+  drive / site.
+
+- **GCC High workloads are unverified against a live tenant.** Certificate
+  sign-in and Graph routing were confirmed live on 2026-11-19 (a commercial
+  source and a GCC High destination in one `smoke-test` run), but no migration
+  has been run in GCC High. Per-API availability there (JSON message create
+  with MAPI extended properties, attachment upload sessions, contact photos,
+  group/site provisioning) is assumed equal to the global cloud. **Change
+  adds:** a passing `smoke-test`, then a one-user pilot, and fixes for
+  whatever differs.
+
+- **Drive files behind a shared mailbox are left at the source.** A
+  `mailbox_type: shared` mapping skips the files workload (no OneDrive) with a
+  warning, and whatif does not inventory those files. **Change adds:** an
+  optional per-mapping files target (another user's OneDrive or a SharePoint
+  library), and whatif rows marked `skip` so the left-behind files are listed.
+
+- **Shared-mailbox flag is not verified.** Nothing checks that a flagged
+  `dest_id` is a shared mailbox, or that an unflagged one is not (the latter
+  surfaces only as the OneDrive provisioning timeout, whose message now points
+  at the setting). **Change adds:** a pre-flight read of
+  `mailboxSettings.userPurpose` (needs `MailboxSettings.Read`).
+
+- **No permissions/sharing migration.** `SourceFile` carries no ACL data.
+  **Change adds:** a permissions model on `SourceFile` plus a destination
+  writer that recreates sharing.
+
+- **`validate` report can't detect data loss.** Counts local `ItemMap` only.
+  **Change adds:** source↔destination reconciliation (counts/checksums).
+
+- **M365 contact sub-folder hierarchy is flattened.** Sub-folder contacts now
+  migrate, but into a top-level destination folder named after the source
+  folder; nested `contactFolders` are not recreated as nested.
+  **Change adds:** nested `childFolders` creation in `ensure_contact_folder`.
+
+- **M365 hidden-folder mail lands in Inbox.** `_folder_paths` doesn't pass
+  `includeHiddenFolders=true`, so messages in hidden folders fall back to
+  Inbox. **Change adds:** include hidden folders in the folder map.
+
+- **Thin pre-flight checks.** `smoke-test` probes one pilot user only.
+  **Change adds:** bulk validation that every `dest_id` mailbox exists, is
+  licensed, and is provisioned before a `run-all`.
+
+## Open — Reliability / scale
+
+- **Files are fully buffered in memory.** `fetch_file` returns full `bytes`.
+  **Change adds:** streaming download→upload.
+
+- **Tenant-level SharePoint/Shared-Drive flows are single-threaded.**
+  **Change adds:** a `ThreadPoolExecutor` over drives/files.
+
+- **Token bucket bursts under contention.** `TokenBucket.acquire` clamps
+  tokens at 0, so N waiters on an empty bucket sleep the same duration and
+  fire simultaneously, exceeding the configured rate.
+  **Change adds:** allow token debt so waiters serialize.
+
+- **Whatif is not fully read-only on state.** M365 `inventory_files` stamps the
+  live files delta cursor (via `iter_files`), and whatif runs write `JobRun`
+  rows. **Change adds:** inventory paths that don't capture cursors; skip
+  JobRun in whatif.
+
+- **Google Drive full vs delta corpora mismatch.** Full pass lists
+  `corpora="user"`; the Changes delta uses `includeItemsFromAllDrives=True`,
+  surfacing shared-drive changes the baseline never enumerated.
+  **Change adds:** align the two scopes.
+
+- **Remaining expired-cursor paths.** Google Calendar syncToken 410 and Graph
+  drive-delta 410 still raise instead of re-baselining (People + Gmail now
+  handled). **Change adds:** the same catch-and-full-resync fallback.
+
+- **MSAL token-cache writes are not process-safe.** Plain `write_text` with no
+  file lock; two concurrent `migrator` processes can corrupt the cache.
+  **Change adds:** atomic temp-file + rename write.
+
+- **Large-file re-upload can duplicate on crash.** `upload_large_file` uses
+  `conflictBehavior: rename`; a crash between upload-complete and the state
+  write re-uploads as "name (1)" on rerun. (Kept `rename` deliberately —
+  `replace` would silently clobber sanitized-name collisions.)
+  **Change adds:** pre-upload existence check by name in the target folder.
+
+## Open — Hygiene
+
+- **Config models silently ignore unknown YAML keys** (pydantic default) — a
+  typo like `concurency:` does nothing. **Change adds:** `extra="forbid"`.
+- **`imap_password_env` pointing at an unset env var yields `None`** and fails
+  later as an opaque IMAP auth error. **Change adds:** fail-fast validation.
+- **`reporting.py` interpolates unescaped strings into HTML.**
+  **Change adds:** `html.escape` on user/error fields.
+- **`JobRun.finished_at` / counts never populated.**
+- **Baseline lint/type debt:** ruff 9 (7 E501 + 2 UP028), mypy 19 (untyped Google
+  client returns, `Returning Any` in thin writers) — pre-existing, concentrated in
+  `google/*` and the thin Graph writers. Verified 2026-11-19.
+
+## Open — Testing
+
+- **Shared-drive / SharePoint flows lack a placement test.** `_migrate` is
+  covered through `run_files`; the two tenant-level flows only have cursor
+  tests. **Change adds:** a `run_shared_drives` / `run_sharepoint_sites` pass
+  through the `test_files_job.py` fake drive client.
